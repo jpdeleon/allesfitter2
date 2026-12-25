@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import http.client
 import json
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -9,9 +11,12 @@ import pytest
 from allesfitter.webapp import (
     Workbench,
     WorkbenchDB,
+    WorkbenchHTTPServer,
     build_job_command,
     build_prepare_command,
     resolve_workspace,
+    serve,
+    workspace_lock,
 )
 
 
@@ -176,3 +181,110 @@ def test_workbench_runner_keeps_results_inside_workspace(tmp_path: Path, monkeyp
 
     assert app.runner.workspace == app.workspace
     assert mcmc == data_dir / "mcmc_results"
+
+
+def _create(app: Workbench, identifier_type: str, value: str) -> dict:
+    return app.create_target({"identifier_type": identifier_type, "identifier_value": value})
+
+
+def test_targets_cannot_share_a_data_directory(tmp_path: Path):
+    app = Workbench(tmp_path)
+    _create(app, "toi", "1234")
+
+    with pytest.raises(ValueError, match="already used by target 'TOI-1234'"):
+        _create(app, "name", "TOI-1234")
+
+    assert len(app.db.list_targets()) == 1
+
+
+def test_deleting_a_target_keeps_a_directory_shared_by_an_older_entry(tmp_path: Path):
+    """Workspaces created before the uniqueness check can still hold such pairs."""
+    app = Workbench(tmp_path)
+    first = _create(app, "toi", "1234")
+    data_dir = Path(first["data_dir"])
+    data_dir.mkdir()
+    second = app.db.create_target("TOI-1234", "name", "TOI-1234", data_dir)
+
+    app.delete_target(second["id"])
+    assert data_dir.exists()
+
+    app.delete_target(first["id"])
+    assert not data_dir.exists()
+
+
+@pytest.mark.parametrize("status", ["queued", "running"])
+def test_target_with_active_job_cannot_be_deleted(tmp_path: Path, status: str):
+    app = Workbench(tmp_path)
+    target = _create(app, "toi", "1234")
+    Path(target["data_dir"]).mkdir()
+    job = app.db.create_job(target["id"], "prepare", ["true"], {}, tmp_path, tmp_path / "log")
+    app.db.update_job(job["id"], status=status)
+
+    with pytest.raises(ValueError, match="Cancel"):
+        app.delete_target(target["id"])
+    assert Path(target["data_dir"]).exists()
+
+    app.db.update_job(job["id"], status="cancelled")
+    app.delete_target(target["id"])
+    assert not Path(target["data_dir"]).exists()
+
+
+def test_second_workbench_on_the_same_workspace_is_refused(tmp_path: Path):
+    with workspace_lock(tmp_path):
+        with pytest.raises(RuntimeError, match="already open"):
+            serve(port=0, workspace=tmp_path)
+
+    with workspace_lock(tmp_path):
+        pass
+
+
+@pytest.fixture()
+def server(tmp_path: Path):
+    instance = WorkbenchHTTPServer(("127.0.0.1", 0), Workbench(tmp_path))
+    thread = threading.Thread(target=instance.serve_forever, daemon=True)
+    thread.start()
+    yield instance
+    instance.shutdown()
+    instance.server_close()
+    thread.join()
+
+
+def _request(server, method: str, path: str, headers: dict, body: str = "") -> int:
+    connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=10)
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        return connection.getresponse().status
+    finally:
+        connection.close()
+
+
+@pytest.mark.parametrize("origin", ["https://evil.example", "null", "http://localhost:1"])
+@pytest.mark.parametrize("method", ["POST", "PUT", "DELETE"])
+def test_cross_origin_writes_are_rejected(server, method: str, origin: str):
+    headers = {"Host": "localhost:5100", "Origin": origin}
+
+    assert _request(server, method, "/api/targets", headers, "{}") == 403
+    assert server.app.db.list_targets() == []
+
+
+@pytest.mark.parametrize("method", ["GET", "POST"])
+def test_foreign_host_header_is_rejected_on_loopback(server, method: str):
+    """DNS rebinding makes Origin and Host agree, so Host itself is checked too."""
+    headers = {"Host": "evil.example", "Origin": "http://evil.example"}
+
+    assert _request(server, method, "/api/state", headers) == 403
+
+
+@pytest.mark.parametrize("host", ["localhost:5100", "127.0.0.1:9999", "[::1]:5100"])
+def test_same_origin_requests_work_through_a_forwarded_port(server, host: str):
+    body = json.dumps({"identifier_type": "toi", "identifier_value": "1234"})
+
+    assert _request(server, "GET", "/api/state", {"Host": host}) == 200
+    headers = {"Host": host, "Origin": f"http://{host}"}
+    assert _request(server, "POST", "/api/targets", headers, body) == 201
+
+
+def test_non_browser_client_without_origin_is_allowed(server):
+    body = json.dumps({"identifier_type": "toi", "identifier_value": "1234"})
+
+    assert _request(server, "POST", "/api/targets", {}, body) == 201

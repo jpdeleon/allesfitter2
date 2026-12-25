@@ -399,7 +399,10 @@ ssh -L 5100:127.0.0.1:5100 user@remote-machine
 Open `http://127.0.0.1:5100`. The workspace stores target directories, their
 results, job logs, and `workbench.sqlite3`; commands run non-interactively
 without a shell. Omit `--workspace` to use `~/ql/allesfitter`, which keeps
-every workbench target and its fits in one place.
+every workbench target and its fits in one place. Only one workbench can open a
+workspace at a time, and a target can be deleted once its jobs have finished or
+been cancelled. When bound to localhost, the server only answers requests
+addressed to `localhost`, `127.0.0.1`, or `[::1]` (any port).
 
 `show-results <dir>` resolves results the same way as the fit commands (inside
 `<dir>`, or under `$ALLESFITTER_RESULTS_DIR/<dir-basename>` when that variable
