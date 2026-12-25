@@ -82,6 +82,15 @@ On Debian/Ubuntu Linux, the GNU Fortran runtime may be required to run `ellc`:
 sudo apt-get install -y libgfortran5
 ```
 
+The `ellc` 1.8.11 package on PyPI contains a macOS library, so on Linux
+`import ellc` fails with `invalid ELF header`. After installing, build the
+library for your machine (needs `gfortran`):
+
+```bash
+scripts/build_ellc.sh                 # uses .venv/bin/python
+scripts/build_ellc.sh "$(which python)"  # any other environment
+```
+
 If you encounter another problem with `ellc`, use the custom installation
 script, which clones `ellc` and builds the Fortran extension modules:
 
