@@ -51,6 +51,44 @@ def _make_alles(posterior_samples, fixed_params, *, settings=None, data=None):
     )
 
 
+def _read_row(text, name):
+    """Return (value, bounds tokens) of a params2.csv row."""
+    row = next(line for line in text.splitlines() if line.startswith(name + ","))
+    fields = row.split(",")
+    return float(fields[1]), fields[3].split()
+
+
+@pytest.mark.parametrize("sample", [_NORMAL_SAMPLE, _UNIFORM_SAMPLE], ids=["normal", "uniform"])
+def test_update_params_keeps_precision_of_tight_posteriors(monkeypatch, tmp_path, sample):
+    """A ~1e-7 d period uncertainty must not be rounded to a zero-width prior."""
+    offsets = (sample - sample.mean()) / sample.std()
+    period = 1.23456789012 + 3.2e-7 * offsets
+    epoch = 2459000.123456 + 1e-6 * offsets
+    alles = _make_alles({"b_period": period, "b_epoch": epoch}, {})
+    monkeypatch.setattr(update_params_module, "allesclass", lambda path: alles)
+
+    update_params(str(tmp_path))
+
+    text = (tmp_path / "params2.csv").read_text()
+    for name, posterior in (("b_period", period), ("b_epoch", epoch)):
+        value, bounds = _read_row(text, name)
+        assert value == pytest.approx(np.median(posterior), abs=1e-9)
+        low, high = float(bounds[1]), float(bounds[2])
+        width = high if bounds[0] == "normal" else high - low
+        assert posterior.std() < width < 5 * posterior.std()
+
+
+def test_update_params_does_not_write_a_partial_file_on_error(monkeypatch, tmp_path):
+    alles = _make_alles({"b_rr": _NORMAL_SAMPLE, "b_period": _NORMAL_SAMPLE}, {})
+    del alles.posterior_params_median["b_period"]
+    monkeypatch.setattr(update_params_module, "allesclass", lambda path: alles)
+
+    with pytest.raises(KeyError, match="b_period"):
+        update_params(str(tmp_path))
+
+    assert not (tmp_path / "params2.csv").exists()
+
+
 def test_update_params_writes_normal_prior_for_normally_distributed_posterior(
     monkeypatch, tmp_path
 ):
@@ -63,7 +101,10 @@ def test_update_params_writes_normal_prior_for_normally_distributed_posterior(
     assert fp == str(tmp_path / "params2.csv")
     median, ll, ul = _percentile_errors(_NORMAL_SAMPLE)
     sig = np.sqrt(ll**2 + ul**2)
-    assert f"b_rr,{median:6f},1,normal {median:6f} {sig:6f}" in text
+    value, bounds = _read_row(text, "b_rr")
+    assert value == pytest.approx(median, rel=1e-12)
+    assert bounds[0] == "normal"
+    assert [float(b) for b in bounds[1:]] == pytest.approx([median, sig], rel=1e-12)
 
 
 def test_update_params_writes_uniform_prior_for_nonnormal_posterior(monkeypatch, tmp_path):
@@ -74,7 +115,10 @@ def test_update_params_writes_uniform_prior_for_nonnormal_posterior(monkeypatch,
 
     text = (tmp_path / "params2.csv").read_text()
     l_limit, mid, u_limit = np.nanpercentile(_UNIFORM_SAMPLE, q=[1, 50, 99])
-    assert f"b_rr,{mid:6f},1,uniform {l_limit:6f} {u_limit:6f}" in text
+    value, bounds = _read_row(text, "b_rr")
+    assert value == pytest.approx(mid, rel=1e-12)
+    assert bounds[0] == "uniform"
+    assert [float(b) for b in bounds[1:]] == pytest.approx([l_limit, u_limit], rel=1e-12)
 
 
 def test_update_params_preserves_fixed_parameters(monkeypatch, tmp_path):
@@ -209,19 +253,6 @@ def test_ttv_rows_skips_companion_with_no_data_coverage():
     text = _ttv_rows(alles)
 
     assert text == ""
-
-
-def test_update_params_continues_after_posterior_section_error(monkeypatch, tmp_path):
-    """A malformed/missing posterior key shouldn't crash update_params(); the
-    error is logged and an (empty) params2.csv is still written."""
-    alles = _make_alles({}, {})
-    del alles.posterior_params_median  # forces the try block to raise
-    monkeypatch.setattr(update_params_module, "allesclass", lambda path: alles)
-
-    fp = update_params(str(tmp_path))
-
-    assert (tmp_path / "params2.csv").exists()
-    assert fp == str(tmp_path / "params2.csv")
 
 
 @pytest.mark.parametrize("debug", [True, False])

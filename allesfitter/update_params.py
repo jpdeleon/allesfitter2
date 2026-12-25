@@ -23,6 +23,15 @@ from allesfitter import allesclass
 from allesfitter.exoworlds_rdx.lightcurves.index_transits import get_tmid_observed_transits
 
 
+def _num(value) -> str:
+    """Shortest text that reads back as the same float.
+
+    A fixed number of decimals would round tight posteriors (e.g. a period
+    known to 1e-7 d) to a zero-width prior.
+    """
+    return repr(float(value))
+
+
 def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
     """Write ``<dir_path>/params2.csv`` from ``dir_path``'s posterior.
 
@@ -56,47 +65,44 @@ def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
     # keys get the posterior-derived prior row; fixed keys get a faithful
     # `name,value,0,,label,unit,` copy.
     text = "#name,value,fit,bounds,label,unit,coupled_with\n"
-    try:
-        ll = alles.posterior_params_ll.copy()  # 16th percentile
-        median = alles.posterior_params_median.copy()  # 50th percentile
-        ul = alles.posterior_params_ul.copy()  # 84th percentile
-        fitkeys_set = set(alles.BASEMENT.fitkeys)
-        for i, name in enumerate(alles.BASEMENT.allkeys):
-            label = alles.BASEMENT.labels[i]
-            unit = alles.BASEMENT.units[i]
-            if name in fitkeys_set:
-                # Fitted parameter: derive prior from posterior shape.
-                norm_test = anderson(alles.posterior_params[name], dist="norm")
-                # crit vals at 15/10/5/2.5/1%; statistic < crit[0] (15%)
-                # -> fail to reject normality.
-                dist = "normal" if norm_test.statistic < norm_test.critical_values[0] else "uniform"
-                if dist == "normal":
-                    l_err, mid, u_err = ll[name], median[name], ul[name]
-                    sig = np.sqrt(l_err**2 + u_err**2)
-                    text += f"{name},{mid:6f},1,normal {mid:6f} {sig:6f},{label},{unit},\n"
-                    if debug:
-                        logger.info(f"{name}: {mid:.6f} +{u_err:.6f} -{l_err:.6f} (normal)")
-                else:
-                    l_limit, mid, u_limit = np.nanpercentile(
-                        alles.posterior_params[name], q=[1, 50, 99]
-                    )
-                    text += f"{name},{mid:6f},1,uniform {l_limit:6f} {u_limit:6f},{label},{unit},\n"
-                    if debug:
-                        logger.info(f"{name}: {l_limit:.6f} < {mid:.6f} < {u_limit:.6f} (uniform)")
-            else:
-                # Fixed parameter: preserve from BASEMENT.params so params2.csv
-                # stays a complete drop-in for params.csv. Skip None values
-                # (intentionally absent entries, e.g. LD law set to None).
-                val = alles.BASEMENT.params.get(name)
-                if val is None:
-                    if debug:
-                        logger.info(f"{name}: skipping (value is None)")
-                    continue
-                text += f"{name},{val},0,,{label},{unit},\n"
+    ll = alles.posterior_params_ll.copy()  # 16th percentile
+    median = alles.posterior_params_median.copy()  # 50th percentile
+    ul = alles.posterior_params_ul.copy()  # 84th percentile
+    fitkeys_set = set(alles.BASEMENT.fitkeys)
+    for i, name in enumerate(alles.BASEMENT.allkeys):
+        label = alles.BASEMENT.labels[i]
+        unit = alles.BASEMENT.units[i]
+        if name in fitkeys_set:
+            # Fitted parameter: derive prior from posterior shape.
+            norm_test = anderson(alles.posterior_params[name], dist="norm")
+            # crit vals at 15/10/5/2.5/1%; statistic < crit[0] (15%)
+            # -> fail to reject normality.
+            dist = "normal" if norm_test.statistic < norm_test.critical_values[0] else "uniform"
+            if dist == "normal":
+                l_err, mid, u_err = ll[name], median[name], ul[name]
+                sig = np.sqrt(l_err**2 + u_err**2)
+                text += f"{name},{_num(mid)},1,normal {_num(mid)} {_num(sig)},{label},{unit},\n"
                 if debug:
-                    logger.info(f"{name}: {val} (fixed)")
-    except Exception as e:
-        logger.error(f"Error: {e}")
+                    logger.info(f"{name}: {mid:.6f} +{u_err:.6f} -{l_err:.6f} (normal)")
+            else:
+                l_limit, mid, u_limit = np.nanpercentile(
+                    alles.posterior_params[name], q=[1, 50, 99]
+                )
+                text += f"{name},{_num(mid)},1,uniform {_num(l_limit)} {_num(u_limit)},{label},{unit},\n"
+                if debug:
+                    logger.info(f"{name}: {l_limit:.6f} < {mid:.6f} < {u_limit:.6f} (uniform)")
+        else:
+            # Fixed parameter: preserve from BASEMENT.params so params2.csv
+            # stays a complete drop-in for params.csv. Skip None values
+            # (intentionally absent entries, e.g. LD law set to None).
+            val = alles.BASEMENT.params.get(name)
+            if val is None:
+                if debug:
+                    logger.info(f"{name}: skipping (value is None)")
+                continue
+            text += f"{name},{val},0,,{label},{unit},\n"
+            if debug:
+                logger.info(f"{name}: {val} (fixed)")
 
     if ttv:
         text += _ttv_rows(alles)
