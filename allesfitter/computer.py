@@ -25,6 +25,7 @@ import os
 import warnings
 
 import numpy as np
+from scipy.linalg import block_diag
 
 from ._numpy_compat import RankWarning, VisibleDeprecationWarning
 
@@ -1886,7 +1887,7 @@ def calculate_lnlike_total(params):
         # --------------------------------------------------------------------------
         elif config.BASEMENT.settings["stellar_var_" + key] in GPs:
             #            print('CASE 3')
-            y, yerr_w = [], []
+            y, yerr_w, design_matrices = [], [], []
             for inst in config.BASEMENT.settings[key2]:
                 #::: calculate the model. if there are any NaN, return -np.inf
                 model_i = calculate_model(params, inst, key)
@@ -1895,8 +1896,17 @@ def calculate_lnlike_total(params):
 
                 #::: calculate the errors and baseline
                 yerr_w_i = calculate_yerr_w(params, inst, key)
-                baseline_i = calculate_baseline(params, inst, key, model=model_i, yerr_w=yerr_w_i)
-                residuals_i = config.BASEMENT.data[inst][key] - model_i - baseline_i
+                residuals_i = config.BASEMENT.data[inst][key] - model_i
+                if config.BASEMENT.settings["baseline_" + key + "_" + inst] == (
+                    "hybrid_linear_multi"
+                ):
+                    #::: marginalised below, jointly with the GP
+                    design_matrices.append(config.BASEMENT.data[inst]["design_matrix"])
+                else:
+                    residuals_i = residuals_i - calculate_baseline(
+                        params, inst, key, model=model_i, yerr_w=yerr_w_i
+                    )
+                    design_matrices.append(np.zeros((len(residuals_i), 0)))
 
                 y += list(residuals_i)
                 yerr_w += list(yerr_w_i)
@@ -1912,6 +1922,9 @@ def calculate_lnlike_total(params):
             try:
                 gp.compute(x, yerr=yerr)
                 lnlike_total += gp.log_likelihood(y)
+                X = block_diag(*design_matrices)[ind_sort]
+                if X.shape[1] > 0:
+                    lnlike_total += _linear_marginal_correction_gp(gp, X, y)
             except Exception:
                 return -np.inf
 
@@ -2433,6 +2446,27 @@ def _hybrid_linear_multi_solve(inst, key, y_resid, yerr_w):
     prior_quad = float(w_hat @ ((1.0 / sigma_p2) * w_hat))
     correction = -0.5 * prior_quad - 0.5 * logdet_A + 0.5 * logdet_Lambda
     return w_hat, correction
+
+
+def _linear_marginal_correction_gp(gp, X, y):
+    """Log-likelihood gained by marginalising linear weights under a GP.
+
+    With C the GP covariance (kernel + white noise), r = y - mean and a prior
+    w ~ N(0, Λ⁻¹), adding this to log N(r; 0, C) gives log N(r; 0, C + X Λ⁻¹ Xᵀ):
+
+        A = Xᵀ C⁻¹ X + Λ,   b = Xᵀ C⁻¹ r
+        correction = ½ bᵀ A⁻¹ b - ½ log det(A) + ½ log det(Λ)
+
+    ``gp`` must already be computed on the rows of ``X`` and ``y``.
+    """
+    k = X.shape[1]
+    sigma_p2 = _HYBRID_LINEAR_MULTI_PRIOR_SIGMA**2
+    C_inv_X = gp.apply_inverse(X)
+    A = X.T @ C_inv_X + np.eye(k) / sigma_p2
+    b = C_inv_X.T @ (y - gp.mean.value)
+    L = np.linalg.cholesky(A)
+    z = np.linalg.solve(L, b)
+    return 0.5 * float(z @ z) - float(np.sum(np.log(np.diag(L)))) - 0.5 * k * np.log(sigma_p2)
 
 
 def _calculate_baseline_and_correction(params, inst, key, model, yerr_w):
