@@ -8,6 +8,7 @@ port forwarding.
 from __future__ import annotations
 
 import csv
+import fcntl
 import json
 import mimetypes
 import os
@@ -17,6 +18,8 @@ import sqlite3
 import subprocess
 import sys
 import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -38,6 +41,8 @@ JOB_KINDS = {
     "ns-output",
 }
 EDITABLE_FILES = {"params.csv", "params_star.csv", "settings.csv"}
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+ACTIVE_STATUSES = {"queued", "running"}
 
 
 def _now() -> str:
@@ -395,7 +400,7 @@ class JobRunner:
 
     def cancel(self, job_id: int) -> None:
         job = self.db.get_job(job_id)
-        if job["status"] not in {"queued", "running"}:
+        if job["status"] not in ACTIVE_STATUSES:
             raise ValueError("Only queued or running jobs can be cancelled")
         with self._lock:
             process = self._processes.get(job_id)
@@ -410,6 +415,12 @@ class Workbench:
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.db = WorkbenchDB(self.workspace / "workbench.sqlite3")
         self.runner = JobRunner(self.db, self.workspace)
+        # The threaded server handles requests concurrently. Every
+        # check-then-mutate on targets/jobs (directory collision check +
+        # insert, active-job check + delete, target lookup + job insert) runs
+        # under this lock so no other request can act between the check and
+        # the mutation. workspace_lock() covers separate server processes.
+        self._mutation_lock = threading.RLock()
 
     def create_target(self, payload: dict[str, Any]) -> dict[str, Any]:
         identifier_type = str(payload.get("identifier_type", "")).strip().lower()
@@ -418,34 +429,55 @@ class Workbench:
         )
         canonical = canonical_target_name(identifier_type, identifier_value, identifier_value)
         name = str(payload.get("name") or canonical).strip()
-        return self.db.create_target(
-            name, identifier_type, identifier_value, self.workspace / _slug(canonical)
-        )
+        data_dir = self.workspace / _slug(canonical)
+        with self._mutation_lock:
+            # The database already reports an exact duplicate of the identifier.
+            for other in self._targets_using(data_dir):
+                if (other["identifier_type"], other["identifier_value"]) != (
+                    identifier_type,
+                    identifier_value,
+                ):
+                    raise ValueError(
+                        f"Directory {data_dir.name} is already used by target '{other['name']}'"
+                    )
+            return self.db.create_target(name, identifier_type, identifier_value, data_dir)
+
+    def _targets_using(self, data_dir: Path) -> list[dict[str, Any]]:
+        return [t for t in self.db.list_targets() if Path(t["data_dir"]) == data_dir]
 
     def create_job(self, payload: dict[str, Any]) -> dict[str, Any]:
-        target = self.db.get_target(int(payload["target_id"]))
         kind = str(payload.get("kind", "prepare"))
         options = payload.get("options") or {}
-        command = build_job_command(target, kind, options, self.workspace)
         job_dir = self.workspace / ".jobs"
-        job_dir.mkdir(exist_ok=True)
-        placeholder = self.db.create_job(
-            target["id"], kind, command, options, self.workspace, job_dir / "pending.log"
-        )
-        log_path = job_dir / f"job-{placeholder['id']}.log"
-        with self.db.connect() as con:
-            con.execute("UPDATE jobs SET log_path=? WHERE id=?", (str(log_path), placeholder["id"]))
+        with self._mutation_lock:
+            # Looked up under the lock: a concurrent delete_target either
+            # finishes first (KeyError here) or sees this job as queued.
+            target = self.db.get_target(int(payload["target_id"]))
+            command = build_job_command(target, kind, options, self.workspace)
+            job_dir.mkdir(exist_ok=True)
+            placeholder = self.db.create_job(
+                target["id"], kind, command, options, self.workspace, job_dir / "pending.log"
+            )
+            log_path = job_dir / f"job-{placeholder['id']}.log"
+            with self.db.connect() as con:
+                con.execute(
+                    "UPDATE jobs SET log_path=? WHERE id=?", (str(log_path), placeholder["id"])
+                )
         self.runner.start(placeholder["id"])
         return self.db.get_job(placeholder["id"])
 
     def delete_target(self, target_id: int) -> None:
-        target = self.db.get_target(target_id)
-        data_dir = Path(target["data_dir"])
-        if data_dir.exists():
-            import shutil
+        with self._mutation_lock:
+            target = self.db.get_target(target_id)
+            if any(job["status"] in ACTIVE_STATUSES for job in self.db.list_jobs(target_id)):
+                raise ValueError("Cancel this target's queued and running jobs before deleting it")
+            data_dir = Path(target["data_dir"])
+            is_shared = len(self._targets_using(data_dir)) > 1
+            if data_dir.exists() and not is_shared:
+                import shutil
 
-            shutil.rmtree(data_dir)
-        self.db.delete_target(target_id)
+                shutil.rmtree(data_dir)
+            self.db.delete_target(target_id)
 
     def state(self) -> dict[str, Any]:
         return {"targets": self.db.list_targets(), "jobs": self.db.list_jobs()}
@@ -537,6 +569,29 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if length > 2_000_000:
             raise ValueError("Request body is too large")
         return json.loads(self.rfile.read(length) or b"{}")
+
+    def _is_trusted_request(self) -> bool:
+        """Reject requests that a foreign web page made through the user's browser.
+
+        A loopback server only answers to loopback host names (any port, for SSH
+        forwarding), which defeats DNS rebinding. Browsers attach ``Origin`` to
+        cross-origin writes, so when present it has to match ``Host``.
+        """
+        host = self.headers.get("Host", "")
+        if self.server.server_address[0] in LOOPBACK_HOSTS:
+            if urlparse(f"//{host}").hostname not in LOOPBACK_HOSTS:
+                return False
+        origin = self.headers.get("Origin")
+        return self.command == "GET" or origin is None or urlparse(origin).netloc == host
+
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        if not self._is_trusted_request():
+            self.close_connection = True
+            self.send_error(HTTPStatus.FORBIDDEN, "Cross-origin request refused")
+            return False
+        return True
 
     def _asset(self, path: Path) -> None:
         if not path.is_file():
@@ -662,16 +717,37 @@ def resolve_workspace(workspace: str | Path | None) -> Path:
     return Path(workspace).expanduser()
 
 
+@contextmanager
+def workspace_lock(workspace: Path) -> Iterator[None]:
+    """Hold the workspace for one server; the OS releases the lock if it dies.
+
+    A second server would mark the first one's live jobs as interrupted.
+    """
+    workspace.mkdir(parents=True, exist_ok=True)
+    with (workspace / ".workbench.lock").open("w") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(
+                f"Workspace {workspace} is already open in another workbench"
+            ) from exc
+        yield
+
+
 def serve(host: str = "127.0.0.1", port: int = 5100, workspace: str | Path | None = None) -> None:
-    app = Workbench(resolve_workspace(workspace))
-    server = WorkbenchHTTPServer((host, port), app)
-    print(f"allesfitter workbench: http://{host}:{port}")
-    print(f"workspace: {app.workspace}")
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        print("warning: this server has no authentication; prefer localhost with SSH forwarding")
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    finally:
-        server.server_close()
+    root = resolve_workspace(workspace)
+    with workspace_lock(root):
+        app = Workbench(root)
+        server = WorkbenchHTTPServer((host, port), app)
+        print(f"allesfitter workbench: http://{host}:{port}")
+        print(f"workspace: {app.workspace}")
+        if host not in LOOPBACK_HOSTS:
+            print(
+                "warning: this server has no authentication; prefer localhost with SSH forwarding"
+            )
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
