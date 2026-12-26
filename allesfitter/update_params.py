@@ -13,6 +13,8 @@ over unchanged.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +23,52 @@ from scipy.stats import anderson
 
 from allesfitter import allesclass
 from allesfitter.exoworlds_rdx.lightcurves.index_transits import get_tmid_observed_transits
+
+
+def _num(value) -> str:
+    """Shortest text that reads back as the same float.
+
+    A fixed number of decimals would round tight posteriors (e.g. a period
+    known to 1e-7 d) to a zero-width prior.
+    """
+    return repr(float(value))
+
+
+def _current_umask() -> int:
+    """The process umask, read without changing it where the OS allows
+    (``os.umask`` is a set-and-return call, racy in threaded callers)."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except OSError:
+        pass
+    umask = os.umask(0o022)
+    os.umask(umask)
+    return umask
+
+
+def _write_atomic(fp: Path, text: str) -> None:
+    """Write ``text`` to ``fp`` so readers only ever see the old or new file.
+
+    The text goes to a temporary file in the same directory (same
+    filesystem, so the rename is atomic) and replaces ``fp`` only once it is
+    fully written and flushed; on any error the temporary file is removed and
+    a previous ``fp`` is left untouched.
+    """
+    fd, tmp = tempfile.mkstemp(dir=fp.parent, prefix=f".{fp.name}.", suffix=".tmp")
+    try:
+        # mkstemp creates 0600; give the result the usual umask-derived mode.
+        os.chmod(tmp, 0o666 & ~_current_umask())
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, fp)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
@@ -56,47 +104,44 @@ def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
     # keys get the posterior-derived prior row; fixed keys get a faithful
     # `name,value,0,,label,unit,` copy.
     text = "#name,value,fit,bounds,label,unit,coupled_with\n"
-    try:
-        ll = alles.posterior_params_ll.copy()  # 16th percentile
-        median = alles.posterior_params_median.copy()  # 50th percentile
-        ul = alles.posterior_params_ul.copy()  # 84th percentile
-        fitkeys_set = set(alles.BASEMENT.fitkeys)
-        for i, name in enumerate(alles.BASEMENT.allkeys):
-            label = alles.BASEMENT.labels[i]
-            unit = alles.BASEMENT.units[i]
-            if name in fitkeys_set:
-                # Fitted parameter: derive prior from posterior shape.
-                norm_test = anderson(alles.posterior_params[name], dist="norm")
-                # crit vals at 15/10/5/2.5/1%; statistic < crit[0] (15%)
-                # -> fail to reject normality.
-                dist = "normal" if norm_test.statistic < norm_test.critical_values[0] else "uniform"
-                if dist == "normal":
-                    l_err, mid, u_err = ll[name], median[name], ul[name]
-                    sig = np.sqrt(l_err**2 + u_err**2)
-                    text += f"{name},{mid:6f},1,normal {mid:6f} {sig:6f},{label},{unit},\n"
-                    if debug:
-                        logger.info(f"{name}: {mid:.6f} +{u_err:.6f} -{l_err:.6f} (normal)")
-                else:
-                    l_limit, mid, u_limit = np.nanpercentile(
-                        alles.posterior_params[name], q=[1, 50, 99]
-                    )
-                    text += f"{name},{mid:6f},1,uniform {l_limit:6f} {u_limit:6f},{label},{unit},\n"
-                    if debug:
-                        logger.info(f"{name}: {l_limit:.6f} < {mid:.6f} < {u_limit:.6f} (uniform)")
-            else:
-                # Fixed parameter: preserve from BASEMENT.params so params2.csv
-                # stays a complete drop-in for params.csv. Skip None values
-                # (intentionally absent entries, e.g. LD law set to None).
-                val = alles.BASEMENT.params.get(name)
-                if val is None:
-                    if debug:
-                        logger.info(f"{name}: skipping (value is None)")
-                    continue
-                text += f"{name},{val},0,,{label},{unit},\n"
+    ll = alles.posterior_params_ll.copy()  # 16th percentile
+    median = alles.posterior_params_median.copy()  # 50th percentile
+    ul = alles.posterior_params_ul.copy()  # 84th percentile
+    fitkeys_set = set(alles.BASEMENT.fitkeys)
+    for i, name in enumerate(alles.BASEMENT.allkeys):
+        label = alles.BASEMENT.labels[i]
+        unit = alles.BASEMENT.units[i]
+        if name in fitkeys_set:
+            # Fitted parameter: derive prior from posterior shape.
+            norm_test = anderson(alles.posterior_params[name], dist="norm")
+            # crit vals at 15/10/5/2.5/1%; statistic < crit[0] (15%)
+            # -> fail to reject normality.
+            dist = "normal" if norm_test.statistic < norm_test.critical_values[0] else "uniform"
+            if dist == "normal":
+                l_err, mid, u_err = ll[name], median[name], ul[name]
+                sig = np.sqrt(l_err**2 + u_err**2)
+                text += f"{name},{_num(mid)},1,normal {_num(mid)} {_num(sig)},{label},{unit},\n"
                 if debug:
-                    logger.info(f"{name}: {val} (fixed)")
-    except Exception as e:
-        logger.error(f"Error: {e}")
+                    logger.info(f"{name}: {mid:.6f} +{u_err:.6f} -{l_err:.6f} (normal)")
+            else:
+                l_limit, mid, u_limit = np.nanpercentile(
+                    alles.posterior_params[name], q=[1, 50, 99]
+                )
+                text += f"{name},{_num(mid)},1,uniform {_num(l_limit)} {_num(u_limit)},{label},{unit},\n"
+                if debug:
+                    logger.info(f"{name}: {l_limit:.6f} < {mid:.6f} < {u_limit:.6f} (uniform)")
+        else:
+            # Fixed parameter: preserve from BASEMENT.params so params2.csv
+            # stays a complete drop-in for params.csv. Skip None values
+            # (intentionally absent entries, e.g. LD law set to None).
+            val = alles.BASEMENT.params.get(name)
+            if val is None:
+                if debug:
+                    logger.info(f"{name}: skipping (value is None)")
+                continue
+            text += f"{name},{val},0,,{label},{unit},\n"
+            if debug:
+                logger.info(f"{name}: {val} (fixed)")
 
     if ttv:
         text += _ttv_rows(alles)
@@ -104,7 +149,7 @@ def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
     if debug:
         logger.info(text)
     fp = dir_path / "params2.csv"
-    np.savetxt(fp, [text], fmt="%s")
+    _write_atomic(fp, text)
     logger.info(f"Saved: {fp}")
     return str(fp)
 
