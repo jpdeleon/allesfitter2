@@ -2788,13 +2788,19 @@ baseline_switch = {
 #::: GP predict in chunks (to avoid memory crashes)
 ###########################################################################
 def gp_predict_in_chunks(gp, y, x, chunk_size=5000):
+    #::: celerite silently returns garbage for unsorted x (e.g. a covariate axis),
+    #::: so predict in sorted order and map the result back
+    x = np.asarray(x, dtype=float)
+    order = np.argsort(x, kind="stable")
+    x_sorted = x[order]
     mu = []
     var = []
     for i in range(int(1.0 * len(x) / chunk_size) + 1):
-        m, v = gp.predict(y, x[i * chunk_size : (i + 1) * chunk_size], return_var=True)
+        m, v = gp.predict(y, x_sorted[i * chunk_size : (i + 1) * chunk_size], return_var=True)
         mu += list(m)
         var += list(v)
-    return np.array(mu), np.array(var)
+    original_order = np.argsort(order, kind="stable")
+    return np.array(mu)[original_order], np.array(var)[original_order]
 
 
 ###############################################################################

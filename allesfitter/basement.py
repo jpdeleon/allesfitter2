@@ -2833,6 +2833,23 @@ class Basement:
     ###############################################################################
     #::: load data
     ###############################################################################
+    def _merge_phot_data(self):
+        """(Re)build ``data["inst_phot"]``, the time-sorted union of all photometry."""
+        self.data["inst_phot"] = {"time": [], "flux": [], "flux_err": [], "inst": []}
+        for inst in self.settings["inst_phot"]:
+            self.data["inst_phot"]["time"] += list(self.data[inst]["time"])
+            self.data["inst_phot"]["flux"] += list(self.data[inst]["flux"])
+            self.data["inst_phot"]["flux_err"] += [inst] * len(
+                self.data[inst]["time"]
+            )  # errors will be sampled/derived later
+            self.data["inst_phot"]["inst"] += [inst] * len(self.data[inst]["time"])
+        ind_sort = np.argsort(self.data["inst_phot"]["time"])
+        self.data["inst_phot"]["ind_sort"] = ind_sort
+        self.data["inst_phot"]["time"] = np.array(self.data["inst_phot"]["time"])[ind_sort]
+        self.data["inst_phot"]["flux"] = np.array(self.data["inst_phot"]["flux"])[ind_sort]
+        self.data["inst_phot"]["flux_err"] = np.array(self.data["inst_phot"]["flux_err"])[ind_sort]
+        self.data["inst_phot"]["inst"] = np.array(self.data["inst_phot"]["inst"])[ind_sort]
+
     def load_data(self):
         """
         Example:
@@ -3082,20 +3099,7 @@ class Basement:
         #::: for cases where all instruments are treated together
         #::: e.g. for stellar variability GPs
         # ======================================================================
-        self.data["inst_phot"] = {"time": [], "flux": [], "flux_err": [], "inst": []}
-        for inst in self.settings["inst_phot"]:
-            self.data["inst_phot"]["time"] += list(self.data[inst]["time"])
-            self.data["inst_phot"]["flux"] += list(self.data[inst]["flux"])
-            self.data["inst_phot"]["flux_err"] += [inst] * len(
-                self.data[inst]["time"]
-            )  # errors will be sampled/derived later
-            self.data["inst_phot"]["inst"] += [inst] * len(self.data[inst]["time"])
-        ind_sort = np.argsort(self.data["inst_phot"]["time"])
-        self.data["inst_phot"]["ind_sort"] = ind_sort
-        self.data["inst_phot"]["time"] = np.array(self.data["inst_phot"]["time"])[ind_sort]
-        self.data["inst_phot"]["flux"] = np.array(self.data["inst_phot"]["flux"])[ind_sort]
-        self.data["inst_phot"]["flux_err"] = np.array(self.data["inst_phot"]["flux_err"])[ind_sort]
-        self.data["inst_phot"]["inst"] = np.array(self.data["inst_phot"]["inst"])[ind_sort]
+        self._merge_phot_data()
 
         self.data["inst_rv"] = {"time": [], "rv": [], "rv_err": [], "inst": []}
         for inst in self.settings["inst_rv"]:
@@ -3620,8 +3624,10 @@ class Basement:
             flat = flux - calculate_baseline(...) - calculate_stellar_var(...)
         Must be called AFTER config.BASEMENT has been assigned, because
         calculate_baseline/calculate_stellar_var read config.BASEMENT.{settings,data}.
-        Re-runs setup_ttv_fit() if fit_ttvs is enabled, since per-transit
-        index arrays depend on the data length.
+        Every row-aligned array is clipped, and the merged photometry (plus the
+        per-transit indices, if fit_ttvs is enabled) is rebuilt to match.
+        Raises ValueError if the trend cannot be computed: fitting unclipped
+        data after the user asked for a clip must not happen silently.
         """
         fmin = self.settings.get("flux_min_flat")
         fmax = self.settings.get("flux_max_flat")
@@ -3635,6 +3641,7 @@ class Basement:
             calculate_baseline,
             calculate_model,
             calculate_stellar_var,
+            update_params,
         )
 
         if _config.BASEMENT is not self:
@@ -3646,24 +3653,41 @@ class Basement:
             )
             return
 
+        #::: theta_0 -> params adds the derived values (e.g. b_incl) the model needs
+        params = update_params(self.theta_0)
+
+        #::: find all masks before applying any, because a stellar-variability GP
+        #::: is conditioned on the merged data of every instrument
+        #::: A stellar GP is one realization shared by all instruments, so it is
+        #::: conditioned on every instrument's residuals ('all') and predicted at
+        #::: this instrument's timestamps. Conditioning it on one instrument alone
+        #::: would ignore the others: a noisy instrument would barely follow a
+        #::: variation the precise ones pin down, and its points would be clipped.
+        joint_stellar_gp = str(self.settings.get("stellar_var_flux", "none")).startswith(
+            "sample_GP"
+        )
+        masks = {}
         for inst in self.settings["inst_phot"]:
             try:
-                model = calculate_model(self.params, inst, "flux")
-                baseline = calculate_baseline(self.params, inst, "flux", model=model)
-                stellar_var = calculate_stellar_var(
-                    self.params,
-                    inst,
-                    "flux",
-                    model=model,
-                    baseline=baseline,
-                )
+                model = calculate_model(params, inst, "flux")
+                baseline = calculate_baseline(params, inst, "flux", model=model)
+                if joint_stellar_gp:
+                    stellar_var = calculate_stellar_var(
+                        params, "all", "flux", xx=self.data[inst]["time"]
+                    )
+                else:
+                    stellar_var = calculate_stellar_var(
+                        params,
+                        inst,
+                        "flux",
+                        model=model,
+                        baseline=baseline,
+                    )
             except Exception as e:
-                warnings.warn(
-                    f'apply_flat_clip(): could not compute trend for "{inst}" '
-                    f"({e}); skipping flat clip for this instrument.",
-                    stacklevel=2,
-                )
-                continue
+                raise ValueError(
+                    "flux_min_flat/flux_max_flat are set, but the initial-guess trend of "
+                    f'"{inst}" could not be computed: {e!r}'
+                ) from e
 
             flux = self.data[inst]["flux"]
             flat = flux - baseline - stellar_var
@@ -3690,17 +3714,24 @@ class Basement:
                 stacklevel=2,
             )
 
-            for k in ("time", "flux", "err_scales_flux", "custom_series"):
-                if k in self.data[inst]:
-                    self.data[inst][k] = self.data[inst][k][mask]
+            masks[inst] = mask
 
+        if not masks:
+            return
+
+        for inst, mask in masks.items():
+            data_inst = self.data[inst]
+            clipped = {
+                k: data_inst[k][mask]
+                for k in ("time", "flux", "err_scales_flux", "custom_series", "design_matrix")
+                if data_inst.get(k) is not None
+            }
+            covariates = {k: v[mask] for k, v in data_inst.get("covariates", {}).items()}
+            self.data[inst] = {**data_inst, **clipped, "covariates": covariates}
+
+        self._merge_phot_data()
         if self.settings.get("fit_ttvs"):
-            try:
-                self.setup_ttv_fit()
-            except Exception as e:
-                warnings.warn(
-                    f"apply_flat_clip(): setup_ttv_fit() failed after clip ({e}).", stacklevel=2
-                )
+            self.setup_ttv_fit()
 
     ###############################################################################
     #::: stellar priors
