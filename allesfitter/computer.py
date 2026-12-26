@@ -2404,6 +2404,26 @@ def baseline_sample_linear_multi(*args):
 _HYBRID_LINEAR_MULTI_PRIOR_SIGMA = 1e3  # matches timex's pm.Normal(0, 1e3)
 
 
+def _column_space_basis(X):
+    """Orthonormal ``(k, r)`` basis ``W`` with ``X @ W`` spanning X's column space.
+
+    The weight prior is isotropic, w ~ N(0, σ_p² I), so the marginal
+    likelihood depends on X only through σ_p² X Xᵀ. Since
+    ``(X W)(X W)ᵀ = X Xᵀ`` this reduction is exact, and it removes the
+    null directions of collinear or duplicated covariates, which would
+    otherwise leave ``Xᵀ C⁻¹ X + Λ`` numerically singular (its only
+    regulariser, 1/σ_p² = 1e-6, is far below float resolution of the data
+    term). ``r`` is X's numerical rank (``numpy.linalg.matrix_rank``'s
+    default tolerance).
+    """
+    k = X.shape[1]
+    if k == 0 or X.shape[0] == 0:
+        return np.zeros((k, 0))
+    _, s, vt = np.linalg.svd(X, full_matrices=False)
+    tol = s.max() * max(X.shape) * np.finfo(float).eps
+    return vt[s > tol].T
+
+
 def _hybrid_linear_multi_solve(inst, key, y_resid, yerr_w):
     """Solve for the MAP weights ŵ and return the per-instrument
     correction term for the marginal log-likelihood.
@@ -2428,22 +2448,23 @@ def _hybrid_linear_multi_solve(inst, key, y_resid, yerr_w):
         to the chi² at ŵ.
     """
     X = config.BASEMENT.data[inst]["design_matrix"]
-    k = X.shape[1]
+    # Solve in an orthonormal basis of X's column space (exact for the
+    # isotropic prior; see _column_space_basis) so collinear covariates
+    # cannot make A singular; map the weights back with W.
+    W = _column_space_basis(X)
+    Xr = X @ W
+    r = Xr.shape[1]
     inv_sigma2 = 1.0 / np.asarray(yerr_w, dtype=float) ** 2
     sigma_p2 = _HYBRID_LINEAR_MULTI_PRIOR_SIGMA**2
-    A = X.T @ (X * inv_sigma2[:, None]) + (1.0 / sigma_p2) * np.eye(k)
-    b = X.T @ (np.asarray(y_resid, dtype=float) * inv_sigma2)
-    try:
-        L = np.linalg.cholesky(A)
-    except np.linalg.LinAlgError:
-        # Ridge nudge for near-singular A (e.g., collinear covariates).
-        A = A + 1e-12 * np.eye(k)
-        L = np.linalg.cholesky(A)
-    w_hat = np.linalg.solve(L.T, np.linalg.solve(L, b))
+    A = Xr.T @ (Xr * inv_sigma2[:, None]) + (1.0 / sigma_p2) * np.eye(r)
+    b = Xr.T @ (np.asarray(y_resid, dtype=float) * inv_sigma2)
+    L = np.linalg.cholesky(A)
+    w_r = np.linalg.solve(L.T, np.linalg.solve(L, b))
+    w_hat = W @ w_r
     logdet_A = 2.0 * float(np.sum(np.log(np.diag(L))))
-    # log det Λ = log det((1/σ_p²) I) = -k log σ_p²
-    logdet_Lambda = -k * np.log(sigma_p2)
-    prior_quad = float(w_hat @ ((1.0 / sigma_p2) * w_hat))
+    # log det Λ = log det((1/σ_p²) I_r) = -r log σ_p²
+    logdet_Lambda = -r * np.log(sigma_p2)
+    prior_quad = float(w_r @ w_r) / sigma_p2
     correction = -0.5 * prior_quad - 0.5 * logdet_A + 0.5 * logdet_Lambda
     return w_hat, correction
 
@@ -2457,9 +2478,15 @@ def _linear_marginal_correction_gp(gp, X, y):
         A = Xᵀ C⁻¹ X + Λ,   b = Xᵀ C⁻¹ r
         correction = ½ bᵀ A⁻¹ b - ½ log det(A) + ½ log det(Λ)
 
-    ``gp`` must already be computed on the rows of ``X`` and ``y``.
+    ``gp`` must already be computed on the rows of ``X`` and ``y``. X is
+    first reduced to its column space (see _column_space_basis), so
+    collinear covariates give the same finite result as their combined
+    column.
     """
+    X = X @ _column_space_basis(X)
     k = X.shape[1]
+    if k == 0:
+        return 0.0
     sigma_p2 = _HYBRID_LINEAR_MULTI_PRIOR_SIGMA**2
     C_inv_X = gp.apply_inverse(X)
     A = X.T @ C_inv_X + np.eye(k) / sigma_p2

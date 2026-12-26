@@ -119,3 +119,81 @@ def test_lnlike_matches_dense_marginal_likelihood(tmp_path, monkeypatch, baselin
     expected = _dense_marginal_lnlike(params, baselines, gp_offset or 0.0)
     expected += computer.calculate_external_priors(params)
     assert lnlike == pytest.approx(expected, rel=1e-8)
+
+
+def _write_collinear_datadir(path, cols, stellar_var):
+    """One instrument with 100 ppm errors and a hybrid_linear_multi baseline
+    on ``cols`` drawn from ``am`` (airmass) and ``am_copy`` (identical)."""
+    err = 1e-4
+    settings = [
+        "#name,value",
+        "companions_phot,b",
+        "companions_rv,",
+        "inst_phot,lco",
+        "inst_rv,",
+        "multiprocess,False",
+        "print_progress,False",
+        "fast_fit,False",
+        "shift_epoch,False",
+        "host_ld_law_lco,quad",
+        "error_flux_lco,sample",
+        "baseline_flux_lco,hybrid_linear_multi",
+        "baseline_flux_lco_cols," + " ".join(cols),
+    ]
+    params = [
+        "#name,value,fit,bounds,label,unit,coupled_with",
+        "b_rr,0.1,1,uniform 0.0 0.3,,,",
+        "b_rsuma,0.15,1,uniform 0.05 0.3,,,",
+        "b_cosi,0.0,1,uniform 0 1,,,",
+        "b_epoch,0.5,1,uniform 0.0 1.0,,,",
+        "b_period,3.5,1,normal 3.5 0.1,,,",
+        "b_f_c,0,0,uniform -1 1,,,",
+        "b_f_s,0,0,uniform -1 1,,,",
+        "dil_lco,0,0,uniform -1 1,,,",
+        "host_ldc_q1_lco,0.5,1,uniform 0 1,,,",
+        "host_ldc_q2_lco,0.5,1,uniform 0 1,,,",
+        f"ln_err_flux_lco,{np.log(err)},1,uniform -12 -1,,,",
+    ]
+    if stellar_var:
+        settings.append("stellar_var_flux,sample_GP_Matern32")
+        params += [
+            f"stellar_var_gp_matern32_lnsigma_flux,{LN_SIGMA},1,uniform -15 0,,,",
+            f"stellar_var_gp_matern32_lnrho_flux,{LN_RHO},1,uniform -5 5,,,",
+        ]
+    rng = np.random.default_rng(3)
+    time = np.linspace(0, 1, 200)
+    airmass = 1 + 0.5 * np.cos(np.pi * time)
+    flux = 1 + 0.01 * (airmass - 1) + rng.normal(0, err, time.size)
+    np.savetxt(
+        path / "lco.csv",
+        np.column_stack([time, flux, np.full(time.size, err), airmass, airmass]),
+        delimiter=",",
+        header="time,flux,flux_err,am,am_copy",
+    )
+    (path / "settings.csv").write_text("\n".join(settings) + "\n")
+    (path / "params.csv").write_text("\n".join(params) + "\n")
+    return str(path)
+
+
+def _lnlike_for(path, cols, stellar_var, design_scale=1.0):
+    path.mkdir()
+    config.init(_write_collinear_datadir(path, cols, stellar_var), quiet=True)
+    data = config.BASEMENT.data["lco"]
+    # Covariates are standardised at load time, so any rescaling has to be
+    # applied to the stored design matrix itself.
+    data["design_matrix"] = design_scale * data["design_matrix"]
+    params = computer.update_params(config.BASEMENT.theta_0)
+    return computer.calculate_lnlike_total(params)
+
+
+@pytest.mark.parametrize("stellar_var", [True, False], ids=["stellar_gp", "white_noise"])
+def test_collinear_covariates_keep_finite_marginal_likelihood(tmp_path, stellar_var):
+    """Two identical covariates under the default (wide) weight prior have the
+    same weight-marginalised covariance, σ_p²·2·x xᵀ, as one √2-scaled column,
+    so both designs must give the same finite likelihood."""
+    duplicated = _lnlike_for(tmp_path / "dup", ["am", "am_copy"], stellar_var)
+    single = _lnlike_for(tmp_path / "single", ["am"], stellar_var, design_scale=np.sqrt(2))
+
+    assert np.isfinite(single)
+    assert np.isfinite(duplicated)
+    assert duplicated == pytest.approx(single, abs=1e-6)
