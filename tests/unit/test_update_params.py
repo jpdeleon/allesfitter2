@@ -263,3 +263,46 @@ def test_update_params_debug_flag_does_not_change_output(monkeypatch, tmp_path, 
     update_params(str(tmp_path), debug=debug)
 
     assert (tmp_path / "params2.csv").exists()
+
+
+@pytest.mark.skipif(
+    not hasattr(__import__("signal"), "SIGXFSZ"), reason="needs RLIMIT_FSIZE/SIGXFSZ (POSIX)"
+)
+def test_update_params_keeps_previous_output_when_write_fails(monkeypatch, tmp_path):
+    """A write that fails part-way (here: a 512-byte file-size limit) must
+    leave the previous params2.csv intact and no temp file behind."""
+    import resource
+    import signal
+
+    previous = "#name,value,fit,bounds,label,unit,coupled_with\nb_rr,0.1,1,uniform 0 1,$R$,,\n"
+    (tmp_path / "params2.csv").write_text(previous)
+    # Enough fitted rows that the new file is well over the 512-byte limit.
+    alles = _make_alles({f"p{i}": _NORMAL_SAMPLE for i in range(40)}, {})
+    monkeypatch.setattr(update_params_module, "allesclass", lambda path: alles)
+
+    old_handler = signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (512, hard))
+    try:
+        with pytest.raises(OSError):
+            update_params(str(tmp_path))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+        signal.signal(signal.SIGXFSZ, old_handler)
+
+    assert (tmp_path / "params2.csv").read_text() == previous
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["params2.csv"]
+
+
+def test_update_params_output_has_umask_permissions(monkeypatch, tmp_path):
+    import os
+
+    alles = _make_alles({"b_rr": _NORMAL_SAMPLE}, {})
+    monkeypatch.setattr(update_params_module, "allesclass", lambda path: alles)
+    umask = os.umask(0o022)
+    try:
+        update_params(str(tmp_path))
+    finally:
+        os.umask(umask)
+
+    assert (tmp_path / "params2.csv").stat().st_mode & 0o777 == 0o644

@@ -13,6 +13,8 @@ over unchanged.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -30,6 +32,43 @@ def _num(value) -> str:
     known to 1e-7 d) to a zero-width prior.
     """
     return repr(float(value))
+
+
+def _current_umask() -> int:
+    """The process umask, read without changing it where the OS allows
+    (``os.umask`` is a set-and-return call, racy in threaded callers)."""
+    try:
+        with open("/proc/self/status") as fh:
+            for line in fh:
+                if line.startswith("Umask:"):
+                    return int(line.split()[1], 8)
+    except OSError:
+        pass
+    umask = os.umask(0o022)
+    os.umask(umask)
+    return umask
+
+
+def _write_atomic(fp: Path, text: str) -> None:
+    """Write ``text`` to ``fp`` so readers only ever see the old or new file.
+
+    The text goes to a temporary file in the same directory (same
+    filesystem, so the rename is atomic) and replaces ``fp`` only once it is
+    fully written and flushed; on any error the temporary file is removed and
+    a previous ``fp`` is left untouched.
+    """
+    fd, tmp = tempfile.mkstemp(dir=fp.parent, prefix=f".{fp.name}.", suffix=".tmp")
+    try:
+        # mkstemp creates 0600; give the result the usual umask-derived mode.
+        os.chmod(tmp, 0o666 & ~_current_umask())
+        with os.fdopen(fd, "w") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, fp)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
 
 
 def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
@@ -110,7 +149,7 @@ def update_params(dir_path: str, ttv: bool = False, debug: bool = False) -> str:
     if debug:
         logger.info(text)
     fp = dir_path / "params2.csv"
-    np.savetxt(fp, [text], fmt="%s")
+    _write_atomic(fp, text)
     logger.info(f"Saved: {fp}")
     return str(fp)
 
