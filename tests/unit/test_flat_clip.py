@@ -122,3 +122,52 @@ def test_clip_raises_when_the_trend_cannot_be_computed(tmp_path, monkeypatch):
 
     with pytest.raises(ValueError, match="flux_min_flat.*lco.*boom"):
         config.init(_write_datadir(tmp_path), quiet=True)
+
+
+def test_clip_uses_the_joint_stellar_gp_of_all_instruments(tmp_path):
+    """Two instruments see the same 3% stellar dimming. The noisier one ("tess",
+    large assumed error) barely constrains a GP on its own, so conditioning
+    the GP on it alone leaves its flux near 0.97 and flux_min_flat=0.98 would
+    drop every tess point. The joint GP, informed by the precise "lco" data,
+    flattens tess to ~1.0 and nothing is dropped."""
+    lines = [
+        "#name,value",
+        "companions_phot,b",
+        "companions_rv,",
+        "inst_phot,lco tess",
+        "inst_rv,",
+        "multiprocess,False",
+        "print_progress,False",
+        "fast_fit,False",
+        "shift_epoch,False",
+        f"flux_min_flat,{FLUX_MIN}",
+        "stellar_var_flux,sample_GP_Matern32",
+    ]
+    params = PARAMS + (
+        "stellar_var_gp_matern32_lnsigma_flux,-3,1,uniform -15 0,,,\n"
+        "stellar_var_gp_matern32_lnrho_flux,0,1,uniform -5 5,,,\n"
+    )
+    rng = np.random.default_rng(0)
+    for k, (inst, noise, ln_err) in enumerate([("lco", 1e-4, -9), ("tess", 3e-3, 0)]):
+        lines += [f"host_ld_law_{inst},quad", f"error_flux_{inst},sample"]
+        params += INST_PARAMS.format(i=inst).replace(
+            f"ln_err_flux_{inst},-6,1,uniform -10 -1",
+            f"ln_err_flux_{inst},{ln_err},1,uniform -10 1",
+        )
+        time = np.linspace(0, 1, N_POINTS) + 0.001 * k
+        flux = 0.97 + rng.normal(0, noise, N_POINTS)
+        np.savetxt(
+            tmp_path / f"{inst}.csv",
+            np.column_stack([time, flux, np.full(N_POINTS, noise)]),
+            delimiter=",",
+            header="time,flux,flux_err",
+        )
+    (tmp_path / "settings.csv").write_text("\n".join(lines) + "\n")
+    (tmp_path / "params.csv").write_text(params)
+
+    config.init(str(tmp_path), quiet=True)
+
+    data = config.BASEMENT.data
+    assert len(data["lco"]["time"]) == N_POINTS
+    assert len(data["tess"]["time"]) == N_POINTS
+    assert np.isfinite(_lnlike())

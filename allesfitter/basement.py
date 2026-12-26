@@ -3658,18 +3658,31 @@ class Basement:
 
         #::: find all masks before applying any, because a stellar-variability GP
         #::: is conditioned on the merged data of every instrument
+        #::: A stellar GP is one realization shared by all instruments, so it is
+        #::: conditioned on every instrument's residuals ('all') and predicted at
+        #::: this instrument's timestamps. Conditioning it on one instrument alone
+        #::: would ignore the others: a noisy instrument would barely follow a
+        #::: variation the precise ones pin down, and its points would be clipped.
+        joint_stellar_gp = str(self.settings.get("stellar_var_flux", "none")).startswith(
+            "sample_GP"
+        )
         masks = {}
         for inst in self.settings["inst_phot"]:
             try:
                 model = calculate_model(params, inst, "flux")
                 baseline = calculate_baseline(params, inst, "flux", model=model)
-                stellar_var = calculate_stellar_var(
-                    params,
-                    inst,
-                    "flux",
-                    model=model,
-                    baseline=baseline,
-                )
+                if joint_stellar_gp:
+                    stellar_var = calculate_stellar_var(
+                        params, "all", "flux", xx=self.data[inst]["time"]
+                    )
+                else:
+                    stellar_var = calculate_stellar_var(
+                        params,
+                        inst,
+                        "flux",
+                        model=model,
+                        baseline=baseline,
+                    )
             except Exception as e:
                 raise ValueError(
                     "flux_min_flat/flux_max_flat are set, but the initial-guess trend of "
