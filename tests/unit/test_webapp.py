@@ -229,6 +229,84 @@ def test_target_with_active_job_cannot_be_deleted(tmp_path: Path, status: str):
     assert not Path(target["data_dir"]).exists()
 
 
+def _run_in_thread(fn, *args, name: str | None = None) -> tuple[threading.Thread, dict]:
+    outcome: dict = {}
+
+    def target() -> None:
+        try:
+            outcome["result"] = fn(*args)
+        except Exception as exc:  # surfaced through `outcome` to the test
+            outcome["error"] = exc
+
+    thread = threading.Thread(target=target, name=name, daemon=True)
+    thread.start()
+    return thread, outcome
+
+
+def test_job_cannot_be_queued_while_its_target_is_being_deleted(tmp_path: Path, monkeypatch):
+    """Pause deletion right after its active-job check and queue a job for the
+    same target: the job must not be created and then silently deleted."""
+    app = Workbench(tmp_path)
+    target = _create(app, "toi", "1234")
+    Path(target["data_dir"]).mkdir()
+    monkeypatch.setattr(app.runner, "start", lambda job_id: None)
+
+    checked, release = threading.Event(), threading.Event()
+    deleter_name = "deleter"
+    list_jobs = app.db.list_jobs
+
+    def paused_list_jobs(*args, **kwargs):
+        jobs = list_jobs(*args, **kwargs)
+        if threading.current_thread().name == deleter_name:
+            checked.set()
+            release.wait(timeout=5)
+        return jobs
+
+    monkeypatch.setattr(app.db, "list_jobs", paused_list_jobs)
+
+    deleter, deleted = _run_in_thread(app.delete_target, target["id"], name=deleter_name)
+    if not checked.wait(timeout=5):
+        pytest.fail("deletion never reached its active-job check")
+    creator, created = _run_in_thread(app.create_job, {"target_id": target["id"]})
+    creator.join(timeout=0.3)
+    release.set()
+    deleter.join(timeout=5)
+    creator.join(timeout=5)
+
+    assert "error" not in deleted
+    assert isinstance(created.get("error"), KeyError)
+    assert app.db.list_targets() == []
+    assert app.db.list_jobs() == []
+
+
+def test_concurrent_targets_cannot_claim_the_same_directory(tmp_path: Path, monkeypatch):
+    """Two creations resolving to one directory must not both pass the
+    collision check before either inserts."""
+    app = Workbench(tmp_path)
+    both_checked = threading.Barrier(2, timeout=0.5)
+    targets_using = app._targets_using
+
+    def paused_targets_using(data_dir):
+        found = targets_using(data_dir)
+        try:
+            both_checked.wait()
+        except threading.BrokenBarrierError:
+            pass  # the other request is (correctly) blocked behind this one
+        return found
+
+    monkeypatch.setattr(app, "_targets_using", paused_targets_using)
+
+    first, first_out = _run_in_thread(_create, app, "toi", "1234")
+    second, second_out = _run_in_thread(_create, app, "name", "TOI-1234")
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    errors = [o["error"] for o in (first_out, second_out) if "error" in o]
+    assert len(errors) == 1
+    assert "already used by target" in str(errors[0])
+    assert len(app.db.list_targets()) == 1
+
+
 def test_second_workbench_on_the_same_workspace_is_refused(tmp_path: Path):
     with workspace_lock(tmp_path):
         with pytest.raises(RuntimeError, match="already open"):

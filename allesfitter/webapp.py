@@ -415,6 +415,12 @@ class Workbench:
         self.workspace.mkdir(parents=True, exist_ok=True)
         self.db = WorkbenchDB(self.workspace / "workbench.sqlite3")
         self.runner = JobRunner(self.db, self.workspace)
+        # The threaded server handles requests concurrently. Every
+        # check-then-mutate on targets/jobs (directory collision check +
+        # insert, active-job check + delete, target lookup + job insert) runs
+        # under this lock so no other request can act between the check and
+        # the mutation. workspace_lock() covers separate server processes.
+        self._mutation_lock = threading.RLock()
 
     def create_target(self, payload: dict[str, Any]) -> dict[str, Any]:
         identifier_type = str(payload.get("identifier_type", "")).strip().lower()
@@ -424,47 +430,54 @@ class Workbench:
         canonical = canonical_target_name(identifier_type, identifier_value, identifier_value)
         name = str(payload.get("name") or canonical).strip()
         data_dir = self.workspace / _slug(canonical)
-        # The database already reports an exact duplicate of the identifier.
-        for other in self._targets_using(data_dir):
-            if (other["identifier_type"], other["identifier_value"]) != (
-                identifier_type,
-                identifier_value,
-            ):
-                raise ValueError(
-                    f"Directory {data_dir.name} is already used by target '{other['name']}'"
-                )
-        return self.db.create_target(name, identifier_type, identifier_value, data_dir)
+        with self._mutation_lock:
+            # The database already reports an exact duplicate of the identifier.
+            for other in self._targets_using(data_dir):
+                if (other["identifier_type"], other["identifier_value"]) != (
+                    identifier_type,
+                    identifier_value,
+                ):
+                    raise ValueError(
+                        f"Directory {data_dir.name} is already used by target '{other['name']}'"
+                    )
+            return self.db.create_target(name, identifier_type, identifier_value, data_dir)
 
     def _targets_using(self, data_dir: Path) -> list[dict[str, Any]]:
         return [t for t in self.db.list_targets() if Path(t["data_dir"]) == data_dir]
 
     def create_job(self, payload: dict[str, Any]) -> dict[str, Any]:
-        target = self.db.get_target(int(payload["target_id"]))
         kind = str(payload.get("kind", "prepare"))
         options = payload.get("options") or {}
-        command = build_job_command(target, kind, options, self.workspace)
         job_dir = self.workspace / ".jobs"
-        job_dir.mkdir(exist_ok=True)
-        placeholder = self.db.create_job(
-            target["id"], kind, command, options, self.workspace, job_dir / "pending.log"
-        )
-        log_path = job_dir / f"job-{placeholder['id']}.log"
-        with self.db.connect() as con:
-            con.execute("UPDATE jobs SET log_path=? WHERE id=?", (str(log_path), placeholder["id"]))
+        with self._mutation_lock:
+            # Looked up under the lock: a concurrent delete_target either
+            # finishes first (KeyError here) or sees this job as queued.
+            target = self.db.get_target(int(payload["target_id"]))
+            command = build_job_command(target, kind, options, self.workspace)
+            job_dir.mkdir(exist_ok=True)
+            placeholder = self.db.create_job(
+                target["id"], kind, command, options, self.workspace, job_dir / "pending.log"
+            )
+            log_path = job_dir / f"job-{placeholder['id']}.log"
+            with self.db.connect() as con:
+                con.execute(
+                    "UPDATE jobs SET log_path=? WHERE id=?", (str(log_path), placeholder["id"])
+                )
         self.runner.start(placeholder["id"])
         return self.db.get_job(placeholder["id"])
 
     def delete_target(self, target_id: int) -> None:
-        target = self.db.get_target(target_id)
-        if any(job["status"] in ACTIVE_STATUSES for job in self.db.list_jobs(target_id)):
-            raise ValueError("Cancel this target's queued and running jobs before deleting it")
-        data_dir = Path(target["data_dir"])
-        is_shared = len(self._targets_using(data_dir)) > 1
-        if data_dir.exists() and not is_shared:
-            import shutil
+        with self._mutation_lock:
+            target = self.db.get_target(target_id)
+            if any(job["status"] in ACTIVE_STATUSES for job in self.db.list_jobs(target_id)):
+                raise ValueError("Cancel this target's queued and running jobs before deleting it")
+            data_dir = Path(target["data_dir"])
+            is_shared = len(self._targets_using(data_dir)) > 1
+            if data_dir.exists() and not is_shared:
+                import shutil
 
-            shutil.rmtree(data_dir)
-        self.db.delete_target(target_id)
+                shutil.rmtree(data_dir)
+            self.db.delete_target(target_id)
 
     def state(self) -> dict[str, Any]:
         return {"targets": self.db.list_targets(), "jobs": self.db.list_jobs()}
